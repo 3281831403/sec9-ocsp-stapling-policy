@@ -32,10 +32,13 @@ _HEX = set("0123456789abcdef")
 
 def parse_timestamp(text):
     """Parse one utc timestamp with a trailing Z."""
-    if not isinstance(text, str) or len(text) < 20:
+    if not isinstance(text, str) or len(text) != 20:
         raise ValueError("timestamps are YYYY-MM-DDTHH:MM:SSZ")
+    for index, expected in ((4, "-"), (7, "-"), (10, "T"), (13, ":"), (16, ":"), (19, "Z")):
+        if text[index] != expected:
+            raise ValueError("timestamps are YYYY-MM-DDTHH:MM:SSZ")
     try:
-        moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        moment = datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
     except ValueError:
         raise ValueError("timestamps name a real utc instant") from None
     return int(moment.timestamp())
@@ -100,6 +103,8 @@ def parse_response(doc):
     revoked_at = doc["revoked_at"]
     if revoked_at is not None:
         parse_timestamp(revoked_at)
+    if status == "revoked" and revoked_at is None:
+        raise ValueError("a revoked response carries the revocation time")
     return {
         "status": status,
         "this_update": doc["this_update"],
@@ -129,9 +134,11 @@ def check_freshness(response, now, max_age):
     produced_at = parse_timestamp(response["produced_at"])
     if next_update <= this_update:
         raise ValueError("the response window is ordered")
-    if moment > next_update:
+    if moment < this_update:
+        raise ValueError("the response is not valid yet")
+    if moment >= next_update:
         raise ValueError("the response has expired")
-    if moment - produced_at >= max_age:
+    if moment - produced_at > max_age:
         raise ValueError("the response is older than the policy allows")
     return True
 
@@ -149,6 +156,8 @@ def check_delegation(response, policy, issuer):
         return True
     if not policy["trust_delegated"]:
         raise ValueError("this policy does not trust delegated responders")
+    if responder["issuer"] != issuer:
+        raise ValueError("the responder is not delegated by this issuer")
     if "OCSPSigning" not in responder["eku"]:
         raise ValueError("the responder lacks the signing key usage")
     return True
@@ -171,11 +180,15 @@ def decide(response, policy, context):
         raise ValueError("staple_present is a boolean")
     if not context["staple_present"]:
         if policy["require_staple"]:
-            return _verdict(policy, "accept", "no staple", "absent")
+            return _verdict(policy, "reject", "missing staple", "absent")
         return _verdict(policy, "accept", "no staple", "absent")
     if response is None:
         return _verdict(policy, "reject", "missing staple", "absent")
     status = response["status"]
+    if context["serial"] != response["serial"]:
+        return _verdict(policy, "reject", "serial mismatch", status)
+    if status == "revoked":
+        return _verdict(policy, "reject", "revoked", status)
     if status == "unknown":
         if policy["allow_unknown"]:
             return _verdict(policy, "accept", "unknown accepted", status)
@@ -204,7 +217,7 @@ def advance_check(session, stage):
         raise ValueError("unknown stage")
     current = STAGES.index(session["stage"])
     target = STAGES.index(stage)
-    if target < current:
+    if target != current + 1:
         raise ValueError("check stages advance one step at a time")
     state = copy.deepcopy(session)
     if stage == "parsed":
